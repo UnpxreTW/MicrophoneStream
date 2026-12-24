@@ -27,6 +27,16 @@ for await (pcm, hostTime) in try await streamer.start() {
 
 停止擷取呼叫 `await streamer.stop()`；消費端結束 `for await`（cancel stream）也會自動收尾。
 
+### 裝置變更與中斷
+
+音訊硬體的聲道數或取樣率改變（例如換了輸入裝置）使 engine 停下，或 iOS 的音訊 session 被中斷（例如來電）時，串流會結束，`for await` 迴圈隨之離開。擷取不會自動重啟；以 `lastInterruption` 分辨原因，要繼續收音就建立新的 `MicrophoneStreamer` 再 `start()`：
+
+```swift
+if let interruption = await streamer.lastInterruption {
+    // .hardwareConfigurationChanged 或 .sessionInterrupted
+}
+```
+
 ### 麥克風權限
 
 `start()` 不代為請求權限：未授權（含使用者尚未決定）直接擲出 `MicrophoneStreamError.permissionDenied`、不往下碰 engine。第一次擷取前先請求：
