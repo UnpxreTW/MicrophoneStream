@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: 2026 Unpxre (GitHub: UnpxreTW)
+# SPDX-License-Identifier: Apache-2.0
+
+name: Rerun Unacquired Jobs
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'List candidates only, do not rerun'
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+concurrency:
+  group: rerun-unacquired
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      SELF_WORKFLOW: ${{ github.workflow }}
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      MAX_ATTEMPT: '5'
+      LOOKBACK_HOURS: '48'
+      MARKER: 'was not acquired by Runner'
+    steps:
+      - name: Rerun jobs that never got a hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          api() { curl -fsS -m 60 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/$1"; }
+          since=$(date -u -d "-$LOOKBACK_HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
+          runs=$(api "actions/runs?per_page=100&created=%3E%3D$since" | jq -c --arg self "$SELF_WORKFLOW" '
+            [.workflow_runs[] | select(.name != $self)]
+            | sort_by(.created_at) | reverse
+            | unique_by([.workflow_id, .head_repository.full_name, .head_branch, .event])[]
+            | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled"))
+            | {id, name, head_branch, run_attempt}')
+          failed=0
+          if [ -z "$runs" ]; then echo 'No failed or cancelled runs in window.'; exit 0; fi
+          while read -r run; do
+            id=$(jq -r .id <<<"$run"); attempt=$(jq -r .run_attempt <<<"$run")
+            label="run $id ($(jq -r '.name + " @ " + .head_branch' <<<"$run"), attempt $attempt)"
+            if ! jobs=$(api "actions/runs/$id/attempts/$attempt/jobs?per_page=100"); then
+              echo "warn $label: could not list jobs"; failed=1; continue
+            fi
+            bad=$(jq -c '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")]' <<<"$jobs")
+            ok=true
+            for job in $(jq -r '.[] | select(.conclusion == "cancelled" and (.runner_id // 0) == 0 and (.steps | length) == 0) | .id' <<<"$bad"); do
+              if ! api "check-runs/$job/annotations" | jq -e --arg m "$MARKER" 'any(.[]; .message | contains($m))' >/dev/null; then ok=false; fi
+            done
+            unacquired=$(jq '[.[] | select(.conclusion == "cancelled" and (.runner_id // 0) == 0 and (.steps | length) == 0)] | length' <<<"$bad")
+            total=$(jq 'length' <<<"$bad")
+            if [ "$total" -eq 0 ] || [ "$unacquired" -ne "$total" ] || [ "$ok" != true ]; then
+              echo "skip $label: not every non-successful job is an unacquired cancellation"; continue
+            fi
+            if [ "$attempt" -ge "$MAX_ATTEMPT" ]; then
+              echo "skip $label: reached attempt limit $MAX_ATTEMPT"; continue
+            fi
+            if [ "$DRY_RUN" = true ]; then
+              echo "would rerun $label ($unacquired job(s))"
+            else
+              if curl -fsS -m 60 -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/actions/runs/$id/rerun-failed-jobs"; then
+                echo "rerun requested for $label ($unacquired job(s))"
+              else
+                echo "warn $label: rerun request failed"; failed=1
+              fi
+            fi
+          done <<<"$runs"
+          exit "$failed"
