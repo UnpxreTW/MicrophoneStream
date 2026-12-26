@@ -38,6 +38,11 @@ public actor MicrophoneStreamer {
 		engine.inputNode.outputFormat(forBus: 0).sampleRate
 	}
 
+	/// 最近一輪擷取被系統中止的原因；沒有被中止（含由 ``stop()`` 或取消串流結束）為 `nil`。
+	///
+	/// 在串流結束之前就設好，consumer 的迴圈一離開即可查詢；下一次 ``start()`` 時清空。
+	public private(set) var lastInterruption: MicrophoneStreamInterruption?
+
 	/// 向系統請求麥克風使用權限；尚未決定時跳出系統對話框，回傳最終是否授與。
 	///
 	/// ``start()`` 不代為請求——未授權（含尚未決定）時直接擲出
@@ -50,8 +55,12 @@ public actor MicrophoneStreamer {
 
 	/// 啟動擷取，回傳一條 `(pcmChunk, hostTime)` 配對的串流。
 	///
-	/// 當 ``stop()`` 被呼叫、或回傳的串流被取消時，串流結束。已在執行中又呼叫
-	/// `start()` 會先停掉前一輪（其串流隨之結束）。
+	/// 當 ``stop()`` 被呼叫、回傳的串流被取消、或 streamer 被釋放時，串流結束。
+	/// 已在執行中又呼叫 `start()` 會先停掉前一輪（其串流隨之結束）。
+	///
+	/// 音訊硬體設定改變（例如換了輸入裝置）使 engine 停下，或 iOS 的音訊 session
+	/// 被中斷（例如來電）時，串流也會結束，原因見 ``lastInterruption``。擷取不會自動
+	/// 重啟；要繼續收音，建立新的 streamer 再啟動，讓它以當下的硬體格式重新建置。
 	///
 	/// 回傳的串流不限制緩衝：麥克風以穩定速率即時產出 chunk，若 consumer 處理跟不上，
 	/// 尚未被消費的 chunk 會持續在串流內部堆積、不會被丟棄。這是刻意的「不丟資料」
@@ -68,11 +77,16 @@ public actor MicrophoneStreamer {
 	public func start() throws -> AsyncStream<(Data, UInt64)> {
 		guard permission.isGranted else { throw MicrophoneStreamError.permissionDenied }
 		stop()
+		lastInterruption = nil
 		let runGeneration = claimGeneration()
 		// `.makeStream()` 不指定 bufferingPolicy 時預設 `.unbounded`——刻意的選擇，
 		// 非遺漏；取捨說明見上方 `start()` 文件註解，勿順手加 bufferingPolicy 限制
 		// 而改變此行為。
 		let (stream, continuation) = AsyncStream<(Data, UInt64)>.makeStream()
+		// 在 engine 啟動前就開始監聽，啟動前後發生的變更才不會漏掉。
+		interruptionObserver = .init(notificationCenter: notificationCenter, engine: engine) { [weak self] interruption in
+			Task { await self?.handleInterruption(interruption, generation: runGeneration) }
+		}
 		do {
 			try beginStreaming(preferredFormat: nil) { outputFormat in
 				let bytesPerFrame: Int = .init(outputFormat.streamDescription.pointee.mBytesPerFrame)
@@ -90,6 +104,7 @@ public actor MicrophoneStreamer {
 				}
 			}
 		} catch {
+			interruptionObserver = nil
 			continuation.finish()
 			throw error
 		}
@@ -124,17 +139,23 @@ public actor MicrophoneStreamer {
 
 	// MARK: Lifecycle
 
-	/// 測試接縫：注入自訂的 session 控制器與權限控制器。
+	/// 測試接縫：注入自訂的 session 控制器、權限控制器、engine 與通知中心。
+	///
+	/// 測試可傳入手動算繪模式的 engine，不需要輸入裝置就能讓 ``start()`` 走到成功路徑。
 	init(
 		configuration: AudioStreamConfiguration = .default,
 		allowsBluetoothInput: Bool = false,
 		session: AudioSessionControlling,
-		permission: MicrophonePermissionControlling
+		permission: MicrophonePermissionControlling,
+		engine: AVAudioEngine = .init(),
+		notificationCenter: NotificationCenter = .default
 	) {
 		self.configuration = configuration
 		self.allowsBluetoothInput = allowsBluetoothInput
 		self.session = session
 		self.permission = permission
+		self.engine = engine
+		self.notificationCenter = notificationCenter
 	}
 
 	deinit {
@@ -142,6 +163,8 @@ public actor MicrophoneStreamer {
 		if sessionActive {
 			try? session.deactivate()
 		}
+		// consumer 只持有串流、不會讓 streamer 活著；不在此結束串流，consumer 會一直等。
+		activeContinuation?.finish()
 	}
 
 	// MARK: Internal
@@ -149,6 +172,18 @@ public actor MicrophoneStreamer {
 	/// 以 run generation 為鍵的拆除：若有較新的一輪在執行則為 no-op。
 	func stop(generation: UInt64) {
 		guard generation == self.generation else { return }
+		teardown()
+	}
+
+	/// 擷取被系統中止時記下原因並結束串流；過期 generation 的通知會被忽略。
+	internal func handleInterruption(_ interruption: MicrophoneStreamInterruption, generation: UInt64) {
+		guard
+			generation == self.generation,
+			activeContinuation != nil
+		else { return }
+		// 啟動前的設定變更也會送到這裡；engine 仍在執行就代表擷取沒有中止。
+		if interruption == .hardwareConfigurationChanged, engine.isRunning { return }
+		lastInterruption = interruption
 		teardown()
 	}
 
@@ -236,13 +271,19 @@ public actor MicrophoneStreamer {
 	/// 標 `nonisolated(unsafe)`：`AVAudioEngine` 非 Sendable，`deinit`（nonisolated）
 	/// 需要在最後一個參考消失時停掉它——此時已無任何並行觸碰，實際安全；
 	/// 其餘存取皆在 actor 隔離內。
-	nonisolated(unsafe) private let engine: AVAudioEngine = .init()
+	nonisolated(unsafe) private let engine: AVAudioEngine
+
+	/// 接收 engine 與 session 中斷通知的通知中心；測試經此接縫送出模擬通知。
+	private let notificationCenter: NotificationCenter
 
 	/// 目前一輪的轉換供應鏈；未在擷取時為 nil。
 	private var producer: StreamProducer?
 
 	/// 作用中串流的 continuation；teardown 時 finish 並清空。
 	private var activeContinuation: AsyncStream<(Data, UInt64)>.Continuation?
+
+	/// 目前一輪的中斷監聽；未在擷取時為 nil。
+	private var interruptionObserver: StreamInterruptionObserver?
 
 	/// 單調遞增的 run id。每輪擷取各認領一個；以過期 generation
 	/// 為鍵的拆除請求會被忽略，因此遲來的串流取消無法拆掉較新的一輪。
@@ -255,6 +296,7 @@ public actor MicrophoneStreamer {
 	private func teardown() {
 		guard producer != nil || engine.isRunning || sessionActive else { return }
 		logger.info("Stopping microphone stream")
+		interruptionObserver = nil
 		engine.inputNode.removeTap(onBus: 0)
 		engine.stop()
 		engine.reset()
